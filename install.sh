@@ -8,7 +8,8 @@ set -eu
 REPO="cheneyveron/luci-theme-maofan"
 DEFAULT_VER="1.2.1"
 DEFAULT_REL="r1"
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+API_BASE="https://api.github.com/repos/${REPO}/releases"
+MIRRORS="https://ghfast.top/ https://gh-proxy.com/"
 MANIFEST_FILE="/etc/maofan/installed-files.list"
 
 ACTION="install"
@@ -35,8 +36,9 @@ MaoFan（猫点饭）OpenWrt 主题与仪表盘一键安装脚本
 
 选项:
   --version <版本>   安装指定版本（例如 1.1.0，默认自动检测最新版）
-  --mirror <前缀>    指定 GitHub 下载镜像前缀（例如 https://ghfast.top/）
-                     镜像仅用于下载 .ipk / STUN 文件；SHA256SUMS.txt 始终直连 GitHub
+  --mirror <前缀>    优先使用指定的 GitHub 下载镜像前缀（例如 https://ghfast.top/）
+                     未指定时先直连 GitHub，失败自动切换 ghfast.top / gh-proxy.com
+                     镜像仅用于下载 .ipk / STUN 文件；校验值始终直连 api.github.com 获取
   --no-enable        仅安装/升级，不自动切换当前 LuCI 主题
   --uninstall        卸载 MaoFan 三件套并恢复默认主题（不改动网络配置）
   -h, --help         显示帮助信息
@@ -108,23 +110,23 @@ fetch_to_file() {
 	esac
 }
 
-fetch_text() {
-	url="$1"
-	timeout="${2:-8}"
-	case "$FETCH_TOOL" in
-		curl)
-			curl -fsSL --connect-timeout 5 --max-time "$timeout" "$url" 2>/dev/null
-			;;
-		uclient-fetch)
-			uclient-fetch -q -T "$timeout" -O - "$url" 2>/dev/null
-			;;
-		wget)
-			wget -q -T "$timeout" -O - "$url" 2>/dev/null
-			;;
-		*)
-			return 1
-			;;
-	esac
+# GitHub release API JSON helpers. JSON is parsed by ucode (a package
+# dependency), never by sed. api_sums emits "<sha256>  <name>" only for assets
+# whose digest matches ^sha256:[0-9a-f]{64}$ and whose name is a plain filename.
+api_tag() {
+	command -v ucode >/dev/null 2>&1 || return 0
+	ucode -l fs -e 'let d; try { d = json(fs.stdin.read("all") ?? ""); } catch (e) { d = null; }
+if (type(d?.tag_name) == "string") print(d.tag_name, "\n");' < "$1" 2>/dev/null || true
+}
+
+api_sums() {
+	command -v ucode >/dev/null 2>&1 || return 0
+	ucode -l fs -e 'let d; try { d = json(fs.stdin.read("all") ?? ""); } catch (e) { d = null; }
+for (let a in (type(d?.assets) == "array" ? d.assets : [])) {
+	let m = match(type(a?.digest) == "string" ? a.digest : "", /^sha256:([0-9a-f]{64})$/);
+	if (m && type(a.name) == "string" && match(a.name, /^[A-Za-z0-9._+-]+$/))
+		print(m[1], "  ", a.name, "\n");
+}' < "$1" 2>/dev/null || true
 }
 
 # 检测包管理器：优先识别真实包库（兼容 OpenWrt 23.05/24.10 opkg、25.12+/SNAPSHOT apk 以及双包管理器共存固件）
@@ -204,22 +206,25 @@ fi
 # 解析版本号
 VER_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-r[0-9]+)?$'
 
-detect_latest_version() {
-	raw="$(fetch_text "$API_URL" 6 || true)"
-	ver="$(printf '%s' "$raw" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)"
-	if [ -n "$ver" ] && printf '%s' "$ver" | grep -Eq "$VER_RE"; then
-		printf '%s\n' "$ver"
-		return 0
-	fi
-	printf '%s\n' "$DEFAULT_VER"
-}
+TMP_DIR="$(mktemp -d /tmp/maofan-install.XXXXXX)"
+RELEASE_JSON="$TMP_DIR/release.json"
+API_SUMS="$TMP_DIR/api.sums"
+FILE_SUMS="$TMP_DIR/SHA256SUMS.txt"
 
+# 版本与校验值均来自 GitHub Release API（直连 api.github.com，HTTPS，绝不经过镜像）
 if [ -n "$REQ_VER" ]; then
 	printf '%s' "$REQ_VER" | grep -Eq "$VER_RE" || die "--version 格式无效：${REQ_VER}（示例：1.2.1 或 v1.2.1-r1）"
 	VERSION="$(printf '%s' "$REQ_VER" | sed 's/^v//')"
 else
 	log "正在检测最新版本..."
-	VERSION="$(detect_latest_version)"
+	fetch_to_file "${API_BASE}/latest" "$RELEASE_JSON" 15 || rm -f "$RELEASE_JSON"
+	VERSION=""
+	[ -s "$RELEASE_JSON" ] && VERSION="$(api_tag "$RELEASE_JSON" | head -n 1 | sed 's/^v//')"
+	if [ -z "$VERSION" ] || ! printf '%s' "$VERSION" | grep -Eq "$VER_RE"; then
+		warn "无法从 GitHub API 获取最新版本号，使用内置版本 ${DEFAULT_VER}"
+		VERSION="$DEFAULT_VER"
+		rm -f "$RELEASE_JSON"
+	fi
 fi
 printf '%s' "$VERSION" | grep -Eq "$VER_RE" || die "版本号格式无效：${VERSION}"
 
@@ -236,17 +241,39 @@ esac
 
 log "准备安装 MaoFan ${PKG_VER}（包管理器：${PKG_MGR}，下载工具：${FETCH_TOOL}）"
 
-TMP_DIR="$(mktemp -d /tmp/maofan-install.XXXXXX)"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG_VER}"
 
-# 校验清单只允许直连 github.com（HTTPS），绝不经过任何镜像
+# 指定版本或未能获取 latest 时，按 tag 获取该版本的 Release API JSON
+if [ ! -s "$RELEASE_JSON" ]; then
+	fetch_to_file "${API_BASE}/tags/${TAG_VER}" "$RELEASE_JSON" 15 || rm -f "$RELEASE_JSON"
+fi
+: > "$API_SUMS"
+[ -s "$RELEASE_JSON" ] && api_sums "$RELEASE_JSON" > "$API_SUMS"
+
+# 备用校验清单：只允许直连 github.com（HTTPS），绝不经过任何镜像
+# （uclient-fetch 无法跟随 github.com 的 Release 跳转，curl / wget 可以）
 download_sums() {
-	dest="$TMP_DIR/SHA256SUMS.txt"
-	rm -f "$dest"
-	fetch_to_file "${BASE_URL}/SHA256SUMS.txt" "$dest" 25 && [ -s "$dest" ]
+	rm -f "$FILE_SUMS"
+	fetch_to_file "${BASE_URL}/SHA256SUMS.txt" "$FILE_SUMS" 25 && [ -s "$FILE_SUMS" ]
 }
 
-# 安装包 / STUN 工具：可走镜像，但下载后必须与直连获取的 SHA256SUMS.txt 一致
+# 按精确文件名取可信校验行：优先 GitHub API 摘要，其次直连获取的 SHA256SUMS.txt
+sum_line() {
+	for src in "$API_SUMS" "$FILE_SUMS"; do
+		[ -s "$src" ] || continue
+		line="$(awk -v f="$1" 'NF == 2 && $2 == f && $1 ~ /^[0-9a-fA-F]+$/ && length($1) == 64 { print $1 "  " $2; exit }' "$src" || true)"
+		if [ -n "$line" ]; then
+			printf '%s\n' "$line"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# 安装包 / STUN 工具：自定义镜像（如有）→ 直连 GitHub → 国内加速镜像；
+# 直连失败一次后后续文件改为镜像优先，避免重复超时。
+# 所有文件下载后都必须与可信校验值一致，因此走镜像是安全的。
+DIRECT_FAILED=0
 download_asset() {
 	fname="$1"
 	dest="$TMP_DIR/$fname"
@@ -260,12 +287,22 @@ download_asset() {
 		fi
 	fi
 
-	# 优先直连 GitHub，失败自动切换国内加速镜像
-	for prefix in "" "https://ghfast.top/" "https://gh-proxy.com/"; do
+	if [ "$DIRECT_FAILED" -eq 1 ]; then
+		sources="$MIRRORS direct"
+	else
+		sources="direct $MIRRORS"
+	fi
+	for m in $sources; do
+		if [ "$m" = "direct" ]; then
+			try_url="$raw_url"
+		else
+			try_url="${m}${raw_url}"
+		fi
 		rm -f "$dest"
-		if fetch_to_file "${prefix}${raw_url}" "$dest" 25 && [ -s "$dest" ]; then
+		if fetch_to_file "$try_url" "$dest" 25 && [ -s "$dest" ]; then
 			return 0
 		fi
+		[ "$m" = "direct" ] && DIRECT_FAILED=1
 	done
 	return 1
 }
@@ -304,16 +341,29 @@ if [ -n "$STUN_ARCH" ]; then
 fi
 
 command -v sha256sum >/dev/null 2>&1 || die "系统缺少 sha256sum，无法校验安装包，已中止安装"
-log "正在直连 GitHub 下载 SHA256SUMS.txt..."
-download_sums || die "无法直连 GitHub 下载 SHA256SUMS.txt（校验清单不经过镜像），已中止安装"
+
+# 下载前先确定可信校验值：GitHub API 摘要不完整时才直连 GitHub 获取 SHA256SUMS.txt
+need_sums=0
+for f in "$PKG1" "$PKG2" "$PKG3" $STUN_ASSET; do
+	[ -n "$(sum_line "$f")" ] || need_sums=1
+done
+if [ "$need_sums" -eq 1 ]; then
+	log "GitHub API 未提供完整校验值，正在直连 GitHub 下载 SHA256SUMS.txt..."
+	download_sums || warn "无法直连 GitHub 下载 SHA256SUMS.txt"
+fi
+for f in "$PKG1" "$PKG2" "$PKG3"; do
+	[ -n "$(sum_line "$f")" ] || die "无法从 GitHub API 或 SHA256SUMS.txt 获取 ${f} 的校验值（校验来源不经过镜像），已中止安装"
+done
 
 for f in "$PKG1" "$PKG2" "$PKG3"; do
 	log "正在下载 ${f}..."
-	download_asset "$f" || die "下载 ${f} 失败，请检查网络或尝试设置 MIRROR=https://ghfast.top/"
+	download_asset "$f" || die "下载 ${f} 失败（已尝试直连 GitHub 与加速镜像），请检查网络或设置 MIRROR=<镜像前缀> 后重试"
 done
 
 STUN_DOWNLOADED=0
-if [ -n "$STUN_ASSET" ]; then
+if [ -n "$STUN_ASSET" ] && [ -z "$(sum_line "$STUN_ASSET")" ]; then
+	warn "缺少 ${STUN_ASSET} 校验值，跳过下载，将回退使用系统 ucode-mod-socket（如有）"
+elif [ -n "$STUN_ASSET" ]; then
 	log "正在下载内置 STUN 探测工具 ${STUN_ASSET}（约 60 KB，零依赖）..."
 	if download_asset "$STUN_ASSET"; then
 		STUN_DOWNLOADED=1
@@ -322,14 +372,14 @@ if [ -n "$STUN_ASSET" ]; then
 	fi
 fi
 
-# 强制 SHA256 完整性校验：每个已下载文件（含 STUN 工具）都必须在清单中且匹配
+# 强制 SHA256 完整性校验：每个已下载文件（含 STUN 工具）都必须有可信校验值且匹配
 log "正在校验安装包 SHA256..."
 : > "$TMP_DIR/verify.sums"
 verify_list="$PKG1 $PKG2 $PKG3"
 [ "$STUN_DOWNLOADED" -eq 1 ] && verify_list="$verify_list $STUN_ASSET"
 for f in $verify_list; do
-	line="$(awk -v f="$f" 'NF == 2 && $2 == f && $1 ~ /^[0-9a-fA-F]+$/ && length($1) == 64 { print $1 "  " $2; exit }' "$TMP_DIR/SHA256SUMS.txt" || true)"
-	[ -n "$line" ] || die "SHA256SUMS.txt 中缺少 ${f} 校验记录，已中止安装"
+	line="$(sum_line "$f")"
+	[ -n "$line" ] || die "GitHub API 与 SHA256SUMS.txt 中均缺少 ${f} 校验记录，已中止安装"
 	printf '%s\n' "$line" >> "$TMP_DIR/verify.sums"
 done
 (cd "$TMP_DIR" && sha256sum -c verify.sums >/dev/null 2>&1) || \
