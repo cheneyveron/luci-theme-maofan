@@ -6,7 +6,7 @@
 set -eu
 
 REPO="cheneyveron/luci-theme-maofan"
-DEFAULT_VER="1.2.1"
+DEFAULT_VER="1.2.2"
 DEFAULT_REL="r1"
 API_BASE="https://api.github.com/repos/${REPO}/releases"
 MIRRORS="https://ghfast.top/ https://gh-proxy.com/"
@@ -213,7 +213,7 @@ FILE_SUMS="$TMP_DIR/SHA256SUMS.txt"
 
 # 版本与校验值均来自 GitHub Release API（直连 api.github.com，HTTPS，绝不经过镜像）
 if [ -n "$REQ_VER" ]; then
-	printf '%s' "$REQ_VER" | grep -Eq "$VER_RE" || die "--version 格式无效：${REQ_VER}（示例：1.2.1 或 v1.2.1-r1）"
+	printf '%s' "$REQ_VER" | grep -Eq "$VER_RE" || die "--version 格式无效：${REQ_VER}（示例：1.2.2 或 v1.2.2-r1）"
 	VERSION="$(printf '%s' "$REQ_VER" | sed 's/^v//')"
 else
 	log "正在检测最新版本..."

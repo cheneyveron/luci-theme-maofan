@@ -3,7 +3,7 @@
 'require maofan.core as core';
 'require maofan.overlays as overlays';
 
-var VERSION = '1.2.1';
+var VERSION = '1.2.2';
 var UPDATE_REPO = 'cheneyveron/luci-theme-maofan';
 var DEFAULT_UPDATE_URL = 'https://api.github.com/repos/' + UPDATE_REPO + '/releases/latest';
 var INSTALL_SH_URL = 'https://raw.githubusercontent.com/' + UPDATE_REPO + '/main/install.sh';
