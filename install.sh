@@ -1,14 +1,13 @@
 #!/bin/sh
 # MaoFan（猫点饭）OpenWrt / ImmortalWrt 一键安装、升级与卸载脚本
 # 兼容 OpenWrt / ImmortalWrt / iStoreOS 23.05 / 24.10 (opkg) 及 25.12+ (apk)
-# 项目主页：https://github.com/huladabang/luci-theme-maofan
+# 项目主页：https://github.com/cheneyveron/luci-theme-maofan
 
 set -eu
 
-REPO="huladabang/luci-theme-maofan"
-DEFAULT_VER="1.2.0"
+REPO="cheneyveron/luci-theme-maofan"
+DEFAULT_VER="1.2.1"
 DEFAULT_REL="r1"
-META_URL="https://mao.fan/openwrt/theme/latest.json"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 MANIFEST_FILE="/etc/maofan/installed-files.list"
 
@@ -37,6 +36,7 @@ MaoFan（猫点饭）OpenWrt 主题与仪表盘一键安装脚本
 选项:
   --version <版本>   安装指定版本（例如 1.1.0，默认自动检测最新版）
   --mirror <前缀>    指定 GitHub 下载镜像前缀（例如 https://ghfast.top/）
+                     镜像仅用于下载 .ipk / STUN 文件；SHA256SUMS.txt 始终直连 GitHub
   --no-enable        仅安装/升级，不自动切换当前 LuCI 主题
   --uninstall        卸载 MaoFan 三件套并恢复默认主题（不改动网络配置）
   -h, --help         显示帮助信息
@@ -202,16 +202,12 @@ if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 300 ] 2>/dev/null; then
 fi
 
 # 解析版本号
+VER_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-r[0-9]+)?$'
+
 detect_latest_version() {
-	raw="$(fetch_text "$META_URL" 5 || true)"
-	ver="$(printf '%s' "$raw" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' | head -n 1)"
-	if [ -n "$ver" ]; then
-		printf '%s\n' "$ver"
-		return 0
-	fi
 	raw="$(fetch_text "$API_URL" 6 || true)"
-	ver="$(printf '%s' "$raw" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' | head -n 1)"
-	if [ -n "$ver" ]; then
+	ver="$(printf '%s' "$raw" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)"
+	if [ -n "$ver" ] && printf '%s' "$ver" | grep -Eq "$VER_RE"; then
 		printf '%s\n' "$ver"
 		return 0
 	fi
@@ -219,11 +215,13 @@ detect_latest_version() {
 }
 
 if [ -n "$REQ_VER" ]; then
-	VERSION="$(printf '%s' "$REQ_VER" | sed 's/^[vV]//')"
+	printf '%s' "$REQ_VER" | grep -Eq "$VER_RE" || die "--version 格式无效：${REQ_VER}（示例：1.2.1 或 v1.2.1-r1）"
+	VERSION="$(printf '%s' "$REQ_VER" | sed 's/^v//')"
 else
 	log "正在检测最新版本..."
 	VERSION="$(detect_latest_version)"
 fi
+printf '%s' "$VERSION" | grep -Eq "$VER_RE" || die "版本号格式无效：${VERSION}"
 
 case "$VERSION" in
 	*-r*)
@@ -241,6 +239,14 @@ log "准备安装 MaoFan ${PKG_VER}（包管理器：${PKG_MGR}，下载工具�
 TMP_DIR="$(mktemp -d /tmp/maofan-install.XXXXXX)"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG_VER}"
 
+# 校验清单只允许直连 github.com（HTTPS），绝不经过任何镜像
+download_sums() {
+	dest="$TMP_DIR/SHA256SUMS.txt"
+	rm -f "$dest"
+	fetch_to_file "${BASE_URL}/SHA256SUMS.txt" "$dest" 25 && [ -s "$dest" ]
+}
+
+# 安装包 / STUN 工具：可走镜像，但下载后必须与直连获取的 SHA256SUMS.txt 一致
 download_asset() {
 	fname="$1"
 	dest="$TMP_DIR/$fname"
@@ -248,14 +254,16 @@ download_asset() {
 
 	if [ -n "$CUSTOM_MIRROR" ]; then
 		m_prefix="$(printf '%s' "$CUSTOM_MIRROR" | sed 's:/*$::')"
-		if fetch_to_file "${m_prefix}/${raw_url}" "$dest" 25; then
+		rm -f "$dest"
+		if fetch_to_file "${m_prefix}/${raw_url}" "$dest" 25 && [ -s "$dest" ]; then
 			return 0
 		fi
 	fi
 
 	# 优先直连 GitHub，失败自动切换国内加速镜像
 	for prefix in "" "https://ghfast.top/" "https://gh-proxy.com/"; do
-		if fetch_to_file "${prefix}${raw_url}" "$dest" 25; then
+		rm -f "$dest"
+		if fetch_to_file "${prefix}${raw_url}" "$dest" 25 && [ -s "$dest" ]; then
 			return 0
 		fi
 	done
@@ -295,6 +303,10 @@ if [ -n "$STUN_ARCH" ]; then
 	STUN_ASSET="maofan-stun-${STUN_ARCH}"
 fi
 
+command -v sha256sum >/dev/null 2>&1 || die "系统缺少 sha256sum，无法校验安装包，已中止安装"
+log "正在直连 GitHub 下载 SHA256SUMS.txt..."
+download_sums || die "无法直连 GitHub 下载 SHA256SUMS.txt（校验清单不经过镜像），已中止安装"
+
 for f in "$PKG1" "$PKG2" "$PKG3"; do
 	log "正在下载 ${f}..."
 	download_asset "$f" || die "下载 ${f} 失败，请检查网络或尝试设置 MIRROR=https://ghfast.top/"
@@ -310,21 +322,19 @@ if [ -n "$STUN_ASSET" ]; then
 	fi
 fi
 
-# 可选 SHA256 完整性校验（仅校验当前已下载的文件）
-if command -v sha256sum >/dev/null 2>&1 && download_asset "SHA256SUMS.txt"; then
-	log "正在校验安装包 SHA256..."
-	: > "$TMP_DIR/verify.sums"
-	for f in "$PKG1" "$PKG2" "$PKG3"; do
-		grep "  ${f}\$" "$TMP_DIR/SHA256SUMS.txt" >> "$TMP_DIR/verify.sums" || true
-	done
-	if [ "$STUN_DOWNLOADED" -eq 1 ]; then
-		grep "  ${STUN_ASSET}\$" "$TMP_DIR/SHA256SUMS.txt" >> "$TMP_DIR/verify.sums" || true
-	fi
-	if [ -s "$TMP_DIR/verify.sums" ]; then
-		(cd "$TMP_DIR" && sha256sum -c verify.sums >/dev/null 2>&1) || \
-			die "安装包 SHA256 校验失败，已中止安装"
-	fi
-fi
+# 强制 SHA256 完整性校验：每个已下载文件（含 STUN 工具）都必须在清单中且匹配
+log "正在校验安装包 SHA256..."
+: > "$TMP_DIR/verify.sums"
+verify_list="$PKG1 $PKG2 $PKG3"
+[ "$STUN_DOWNLOADED" -eq 1 ] && verify_list="$verify_list $STUN_ASSET"
+for f in $verify_list; do
+	line="$(awk -v f="$f" 'NF == 2 && $2 == f && $1 ~ /^[0-9a-fA-F]+$/ && length($1) == 64 { print $1 "  " $2; exit }' "$TMP_DIR/SHA256SUMS.txt" || true)"
+	[ -n "$line" ] || die "SHA256SUMS.txt 中缺少 ${f} 校验记录，已中止安装"
+	printf '%s\n' "$line" >> "$TMP_DIR/verify.sums"
+done
+(cd "$TMP_DIR" && sha256sum -c verify.sums >/dev/null 2>&1) || \
+	die "安装包 SHA256 校验失败，已中止安装"
+log "SHA256 校验通过"
 
 # 通过真实运行能力检测核心依赖（仅需 LuCI 自带的 ucode + fs/ubus/uci + rpcd，零额外依赖）
 MISSING_DEPS=""

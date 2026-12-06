@@ -89,7 +89,8 @@ if (action == 'start') {
 	if (length(existing_pid) && pid_alive(existing_pid))
 		reply({ ok: true, started: false, running: true, message: '升级任务正在进行中' });
 
-	let use_mirror = (req.use_mirror !== false);
+	// Mirrors are opt-in; they only serve payload assets, never SHA256SUMS.txt
+	let use_mirror = (req.use_mirror === true);
 	let target = (type(req.target) == 'string') ? trim(replace(req.target, /^[vV]/, '')) : '';
 	if (length(target) && !match(target, /^[0-9]+\.[0-9]+\.[0-9]+$/))
 		reply({ ok: false, error: '目标版本号格式不正确' });

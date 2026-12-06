@@ -933,10 +933,10 @@ function mount(root, api) {
 		var mirrorCheck = document.createElement('input');
 		mirrorCheck.type = 'checkbox';
 		mirrorCheck.className = 'mf-set-checkbox';
-		mirrorCheck.checked = true;
+		mirrorCheck.checked = false;
 		var mirrorRow = add(el('label', 'mf-set-check-row mf-upg-mirror'), [
 			mirrorCheck,
-			el('span', '', '使用国内加速镜像（ghfast.top，失败自动切换直连）')
+			el('span', '', '使用国内加速镜像下载安装包（ghfast.top；校验清单始终直连 GitHub）')
 		]);
 
 		var upgStageEl = el('span', 'mf-upg-stage', '');

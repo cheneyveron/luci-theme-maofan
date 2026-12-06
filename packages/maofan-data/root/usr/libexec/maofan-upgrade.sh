@@ -1,11 +1,12 @@
 #!/bin/sh
 # MaoFan Web UI detached online upgrader
-# Strictly fetches official GitHub Release assets with mandatory SHA-256 verification.
+# Fetches GitHub Release assets of the fork with mandatory SHA-256 verification.
+# SHA256SUMS.txt is always fetched directly from github.com over HTTPS; mirrors
+# (opt-in) may only serve the .ipk / stun assets, which must match that file.
 set -eu
 trap '' HUP
 
-REPO="huladabang/luci-theme-maofan"
-META_URL="https://mao.fan/openwrt/theme/latest.json"
+REPO="cheneyveron/luci-theme-maofan"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 DEFAULT_REL="r1"
 MANIFEST_FILE="/etc/maofan/installed-files.list"
@@ -14,7 +15,7 @@ STATE_FILE="/tmp/maofan-upgrade.json"
 STATE_TMP="/tmp/maofan-upgrade.json.new"
 LOG_FILE="/tmp/maofan-upgrade.log"
 
-USE_MIRROR=1
+USE_MIRROR=0
 REQ_VER=""
 TMP_DIR=""
 TARGET_VER=""
@@ -173,12 +174,8 @@ if [ -n "$REQ_VER" ]; then
 		fail "目标版本号格式无效"
 	fi
 else
-	raw_meta="$(fetch_text "$META_URL" 8 || true)"
-	TARGET_VER="$(printf '%s' "$raw_meta" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)"
-	if [ -z "$TARGET_VER" ]; then
-		raw_api="$(fetch_text "$API_URL" 8 || true)"
-		TARGET_VER="$(printf '%s' "$raw_api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)"
-	fi
+	raw_api="$(fetch_text "$API_URL" 8 || true)"
+	TARGET_VER="$(printf '%s' "$raw_api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)"
 fi
 
 if ! printf '%s' "$TARGET_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
@@ -197,6 +194,15 @@ write_state "running" 3 35 "正在下载 ${TAG_VER} 安装包与校验清单…"
 
 TMP_DIR="$(mktemp -d /tmp/maofan-upgrade-work.XXXXXX)"
 
+# Checksum list: direct github.com HTTPS only, never through a mirror.
+download_sums() {
+	dest="$TMP_DIR/SHA256SUMS.txt"
+	rm -f "$dest"
+	fetch_to_file "${BASE_URL}/SHA256SUMS.txt" "$dest" 30 && [ -s "$dest" ]
+}
+
+# Payload assets: direct first; mirrors only when opted in. Integrity is
+# enforced afterwards against the directly fetched SHA256SUMS.txt.
 download_asset() {
 	fname="$1"
 	dest="$TMP_DIR/$fname"
@@ -204,7 +210,7 @@ download_asset() {
 	if [ "$USE_MIRROR" -eq 1 ]; then
 		mirrors="https://ghfast.top/ https://gh-proxy.com/ direct"
 	else
-		mirrors="direct https://ghfast.top/ https://gh-proxy.com/"
+		mirrors="direct"
 	fi
 	for m in $mirrors; do
 		if [ "$m" = "direct" ]; then
@@ -212,6 +218,7 @@ download_asset() {
 		else
 			try_url="${m}${raw_url}"
 		fi
+		rm -f "$dest"
 		if fetch_to_file "$try_url" "$dest" 30 && [ -s "$dest" ]; then
 			return 0
 		fi
@@ -243,8 +250,10 @@ detect_stun_arch() {
 }
 
 # Download SHA256SUMS.txt and the 3 ipk packages
-log_line "下载 SHA256SUMS.txt…"
-download_asset "SHA256SUMS.txt" || fail "下载 SHA256SUMS.txt 失败（${TAG_VER} 可能尚未完成发布产物构建）"
+command -v sha256sum >/dev/null 2>&1 || fail "系统缺少 sha256sum，无法校验安装包，已中止升级"
+
+log_line "直连 GitHub 下载 SHA256SUMS.txt…"
+download_sums || fail "无法直连 GitHub 下载 SHA256SUMS.txt（校验清单不经过加速镜像），已中止升级"
 
 for f in "$PKG1" "$PKG2" "$PKG3"; do
 	log_line "下载 ${f}…"
@@ -266,32 +275,16 @@ fi
 
 # Step 4: Mandatory SHA-256 & archive integrity verification
 write_state "running" 4 62 "正在校验安装包 SHA-256 完整性…" "$TARGET_VER"
-if command -v sha256sum >/dev/null 2>&1; then
-	: > "$TMP_DIR/verify.sums"
-	matched_pkgs=0
-	for f in "$PKG1" "$PKG2" "$PKG3"; do
-		line="$(grep "  ${f}\$" "$TMP_DIR/SHA256SUMS.txt" | head -n 1 || true)"
-		[ -n "$line" ] || fail "SHA256SUMS.txt 中缺少 ${f} 校验记录，已中止安装"
-		printf '%s\n' "$line" >> "$TMP_DIR/verify.sums"
-		matched_pkgs=$((matched_pkgs + 1))
-	done
-	if [ "$STUN_DOWNLOADED" -eq 1 ]; then
-		sline="$(grep "  ${STUN_ASSET}\$" "$TMP_DIR/SHA256SUMS.txt" | head -n 1 || true)"
-		if [ -n "$sline" ]; then
-			printf '%s\n' "$sline" >> "$TMP_DIR/verify.sums"
-		else
-			STUN_DOWNLOADED=0
-		fi
-	fi
-	[ "$matched_pkgs" -eq 3 ] || fail "SHA256 校验清单不完整"
-	(cd "$TMP_DIR" && sha256sum -c verify.sums >> "$LOG_FILE" 2>&1) || fail "安装包 SHA-256 校验失败，已拒绝覆盖系统文件"
-	log_line "SHA-256 完整性校验通过"
-else
-	for f in "$PKG1" "$PKG2" "$PKG3"; do
-		tar -tzf "$TMP_DIR/$f" 2>/dev/null | grep -q 'data.tar.gz' || fail "${f} 归档校验失败"
-	done
-	log_line "系统未内置 sha256sum，已通过 tar 归档完整性检查"
-fi
+: > "$TMP_DIR/verify.sums"
+verify_list="$PKG1 $PKG2 $PKG3"
+[ "$STUN_DOWNLOADED" -eq 1 ] && verify_list="$verify_list $STUN_ASSET"
+for f in $verify_list; do
+	line="$(awk -v f="$f" 'NF == 2 && $2 == f && $1 ~ /^[0-9a-fA-F]+$/ && length($1) == 64 { print $1 "  " $2; exit }' "$TMP_DIR/SHA256SUMS.txt" || true)"
+	[ -n "$line" ] || fail "SHA256SUMS.txt 中缺少 ${f} 校验记录，已中止升级"
+	printf '%s\n' "$line" >> "$TMP_DIR/verify.sums"
+done
+(cd "$TMP_DIR" && sha256sum -c verify.sums >> "$LOG_FILE" 2>&1) || fail "安装包 SHA-256 校验失败，已拒绝覆盖系统文件"
+log_line "SHA-256 完整性校验通过"
 
 # Step 5: Install packages cleanly (preserve /etc/config/maofan and active theme)
 write_state "running" 5 80 "正在安装 ${TAG_VER} 三件套并刷新缓存…" "$TARGET_VER"
@@ -345,7 +338,7 @@ else
 	install_via_unpack
 fi
 
-# Update maofan-stun binary if verified and runnable
+# Update maofan-stun binary (checksum already verified above; only now is it executed)
 if [ "$STUN_DOWNLOADED" -eq 1 ]; then
 	chmod 0755 "$TMP_DIR/$STUN_ASSET" 2>/dev/null || true
 	if "$TMP_DIR/$STUN_ASSET" -V >/dev/null 2>&1; then
