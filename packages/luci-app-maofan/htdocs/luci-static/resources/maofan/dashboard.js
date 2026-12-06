@@ -1548,6 +1548,9 @@ function mount(root, api) {
 				populateWallpaperOptions(st.wallpaper_mode || 'bing', !!st.wallpaper_url_set);
 				updCheck.checked = st.update_check !== false;
 				setMsg('', false);
+				saveBtn.disabled = !api.settingsSave;
+				if (!api.settingsSave)
+					setMsg('当前登录账号没有保存设置的权限（需要 ACL 组 luci-app-maofan 写权限）', true);
 				openState = true;
 				backdrop.style.display = 'flex';
 				requestAnimationFrame(function() {
@@ -1647,6 +1650,12 @@ function mount(root, api) {
 	}
 
 	async function triggerNat() {
+		if (!api.nat) {
+			errorText = '当前登录账号没有 NAT 检测权限（需要 ACL 组 luci-app-maofan-nat）';
+			if (latest)
+				updateView(latest);
+			return;
+		}
 		try {
 			await api.nat();
 			errorText = '';

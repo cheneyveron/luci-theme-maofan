@@ -1,6 +1,6 @@
 {
 	"luci-app-maofan": {
-		"description": "Read Maofan dashboard and connection telemetry",
+		"description": "Maofan dashboard: read telemetry, connections, static IP info and upgrade status; save device labels and theme/dashboard settings",
 		"read": {
 			"ubus": {
 				"maofan": [ "snapshot", "connections", "static_ip_get", "upgrade_status" ]
@@ -8,7 +8,23 @@
 		},
 		"write": {
 			"ubus": {
-				"maofan": [ "device_save", "static_ip_save", "settings_save", "upgrade_start" ]
+				"maofan": [ "device_save", "settings_save" ]
+			}
+		}
+	},
+	"luci-app-maofan-network": {
+		"description": "Maofan static IP assignment: edits DHCP host and device-gateway configuration (runs as root)",
+		"write": {
+			"ubus": {
+				"maofan": [ "static_ip_save" ]
+			}
+		}
+	},
+	"luci-app-maofan-upgrade": {
+		"description": "Maofan online upgrade: downloads and installs MaoFan packages as root",
+		"write": {
+			"ubus": {
+				"maofan": [ "upgrade_start" ]
 			}
 		}
 	},

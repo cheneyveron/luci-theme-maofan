@@ -878,6 +878,9 @@ function createDeviceDrawer(hostRoot, api, helpers, callbacks) {
 	editBtn.onclick = function() {
 		toggleEdit(!editOpen);
 	};
+	// Hidden when the session lacks device_save permission
+	if (!api.deviceSave)
+		editBtn.style.display = 'none';
 
 	// Section 1: Real-time traffic & 7-day history toggle
 	var drDownVal = el('strong', 'mf-down', '—');
@@ -1253,7 +1256,7 @@ function createDeviceDrawer(hostRoot, api, helpers, callbacks) {
 	}
 
 	async function saveStaticIp(action) {
-		if (!currentData || staticSaving)
+		if (!currentData || staticSaving || !api.staticIpSave)
 			return;
 		var isDelete = action === 'delete';
 		var ipVal = staticIpInput.value.trim();
@@ -1318,7 +1321,7 @@ function createDeviceDrawer(hostRoot, api, helpers, callbacks) {
 	});
 
 	async function saveDeviceCustomization() {
-		if (!currentData || saving)
+		if (!currentData || saving || !api.deviceSave)
 			return;
 		saving = true;
 		saveEditBtn.disabled = true;

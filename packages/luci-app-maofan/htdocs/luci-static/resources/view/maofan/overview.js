@@ -65,6 +65,47 @@ var nat = rpc.declare({
 	expect: {}
 });
 
+var sessionAccess = rpc.declare({
+	object: 'session',
+	method: 'access',
+	params: ['scope', 'object', 'function'],
+	expect: { '': {} }
+});
+
+// Methods gated by separate ACL groups (see rpcd acl.d/luci-app-maofan.json).
+var GATED_METHODS = {
+	device_save: 'luci-app-maofan',
+	settings_save: 'luci-app-maofan',
+	static_ip_save: 'luci-app-maofan-network',
+	upgrade_start: 'luci-app-maofan-upgrade',
+	nat_start: 'luci-app-maofan-nat'
+};
+
+// Resolves to false only when rpcd explicitly reports the method as denied;
+// unknown results (probe unavailable) stay permissive and are handled at
+// call time instead. root has '*' and is always allowed.
+function probeAccess(method) {
+	return L.resolveDefault(sessionAccess('ubus', 'maofan', method), null).then(function(res) {
+		return !(res && res.access === false);
+	});
+}
+
+function isPermissionError(e) {
+	var msg = String((e && e.message) || e || '');
+	return /ubus code 6\b|permission denied|access denied|权限/i.test(msg);
+}
+
+// Turns an rpcd "permission denied" rejection into a readable message.
+function guardCall(method, fn) {
+	return function() {
+		return Promise.resolve(fn.apply(this, arguments)).catch(function(e) {
+			if (isPermissionError(e))
+				throw new Error('当前登录账号没有执行此操作的权限（需要 ACL 组 ' + GATED_METHODS[method] + '），请使用 root 登录或在 /etc/config/rpcd 中授权');
+			throw e;
+		});
+	};
+}
+
 var reboot = rpc.declare({
 	object: 'system',
 	method: 'reboot',
@@ -99,12 +140,23 @@ function resolveMenuUrl(tree, candidates, fallback) {
 
 return view.extend({
 	load: function() {
-		if (ui && ui.menu && typeof ui.menu.load === 'function') {
-			return ui.menu.load().catch(function() { return null; });
-		}
-		return Promise.resolve(null);
+		var menuP = (ui && ui.menu && typeof ui.menu.load === 'function')
+			? ui.menu.load().catch(function() { return null; })
+			: Promise.resolve(null);
+		var methods = Object.keys(GATED_METHODS);
+		var accessP = Promise.all(methods.map(probeAccess)).then(function(list) {
+			var acl = {};
+			methods.forEach(function(m, i) { acl[m] = list[i]; });
+			return acl;
+		});
+		return Promise.all([menuP, accessP]);
 	},
-	render: function(menuTree) {
+	render: function(loaded) {
+		var menuTree = loaded ? loaded[0] : null;
+		var acl = (loaded && loaded[1]) || {};
+		function allowed(method) {
+			return acl[method] !== false;
+		}
 		var root = E('div', { 'id': 'maofan-root' });
 		dashboard.mount(root, {
 			snapshot: function(includeHistory) {
@@ -120,13 +172,13 @@ return view.extend({
 					opts.limit || 200
 				);
 			},
-			deviceSave: function(mac, name, icon, access) {
+			deviceSave: allowed('device_save') ? guardCall('device_save', function(mac, name, icon, access) {
 				return deviceSave(mac || '', name || '', icon || 'auto', access || 'auto');
-			},
+			}) : null,
 			staticIpGet: function(mac) {
 				return staticIpGet(mac || '');
 			},
-			staticIpSave: function(opts) {
+			staticIpSave: allowed('static_ip_save') ? guardCall('static_ip_save', function(opts) {
 				opts = opts || {};
 				return staticIpSave(
 					opts.mac || '',
@@ -137,18 +189,20 @@ return view.extend({
 					opts.dns_mode || 'inherit',
 					opts.dns || ''
 				);
-			},
-			settingsSave: function(opts) {
+			}) : null,
+			// Absent fields are sent as undefined (dropped from the JSON-RPC
+			// request) so settings_save keeps their current UCI values.
+			settingsSave: allowed('settings_save') ? guardCall('settings_save', function(opts) {
 				opts = opts || {};
 				return settingsSave(
-					opts.wan != null ? String(opts.wan) : 'auto',
-					opts.nav_layout === 'top' ? 'top' : 'side',
-					opts.temp_layout === 'stack' ? 'stack' : 'grid',
-					opts.brand_title != null ? String(opts.brand_title) : '',
-					opts.wallpaper_mode != null ? String(opts.wallpaper_mode) : 'bing',
-					opts.update_check !== false
+					opts.wan != null ? String(opts.wan) : undefined,
+					opts.nav_layout != null ? (opts.nav_layout === 'top' ? 'top' : 'side') : undefined,
+					opts.temp_layout != null ? (opts.temp_layout === 'stack' ? 'stack' : 'grid') : undefined,
+					opts.brand_title != null ? String(opts.brand_title) : undefined,
+					opts.wallpaper_mode != null ? String(opts.wallpaper_mode) : undefined,
+					opts.update_check != null ? opts.update_check !== false : undefined
 				);
-			},
+			}) : null,
 			dhcpUrl: resolveMenuUrl(menuTree, ['admin/network/dhcp'], 'admin/network/dhcp'),
 			deviceGatewayUrl: resolveMenuUrl(menuTree, ['admin/network/device-gateway'], 'admin/network/device-gateway'),
 			urls: {
@@ -158,14 +212,14 @@ return view.extend({
 				syslog: resolveMenuUrl(menuTree, ['admin/status/logs/syslog', 'admin/status/logs', 'admin/status/syslog'], 'admin/status/syslog'),
 				software: resolveMenuUrl(menuTree, ['admin/system/package-manager', 'admin/system/opkg'], 'admin/system/package-manager')
 			},
-			upgradeStart: function(opts) {
+			upgradeStart: allowed('upgrade_start') ? guardCall('upgrade_start', function(opts) {
 				opts = opts || {};
-				return upgradeStart(opts.use_mirror !== false, opts.target ? String(opts.target) : '');
-			},
+				return upgradeStart(opts.use_mirror === true, opts.target ? String(opts.target) : '');
+			}) : null,
 			upgradeStatus: function() {
 				return upgradeStatus();
 			},
-			nat: nat,
+			nat: allowed('nat_start') ? guardCall('nat_start', nat) : null,
 			reboot: function() {
 				return new Promise(function(resolve, reject) {
 					ui.showModal('重启路由器', [
