@@ -1178,6 +1178,17 @@ if (!nat) {
 	}
 }
 
+const DEFAULT_UPDATE_URL = 'https://api.github.com/repos/cheneyveron/luci-theme-maofan/releases/latest';
+
+// Only https:// update sources are honoured; the legacy mao.fan feed (old
+// /etc/config/maofan default kept across upgrades) maps to the fork's API.
+function update_url() {
+	let u = trim('' + (cfg.get('maofan', 'main', 'update_url') ?? ''));
+	if (!length(u) || u == 'https://mao.fan/openwrt/theme/latest.json')
+		return DEFAULT_UPDATE_URL;
+	return match(u, /^https:\/\/[^ \t"'<>]+$/) ? u : DEFAULT_UPDATE_URL;
+}
+
 function clean_board_model(b) {
 	let raw = trim('' + (b?.model ?? ''));
 	// Strip useless x86 DMI placeholder tokens like "Default string", "To be filled by O.E.M."
@@ -1273,7 +1284,7 @@ let response = {
 	nat_running: fs.access('/tmp/maofan-nat.lock'),
 	update: {
 		enabled: (cfg.get('maofan', 'main', 'update_check') ?? '1') != '0',
-		url: trim(cfg.get('maofan', 'main', 'update_url') ?? '') || 'https://mao.fan/openwrt/theme/latest.json'
+		url: update_url()
 	},
 	settings: {
 		wan: trim('' + (cfg.get('maofan', 'main', 'wan') ?? 'auto')) || 'auto',

@@ -4,6 +4,12 @@
 'require maofan.overlays as overlays';
 
 var VERSION = '1.2.0';
+var UPDATE_REPO = 'cheneyveron/luci-theme-maofan';
+var DEFAULT_UPDATE_URL = 'https://api.github.com/repos/' + UPDATE_REPO + '/releases/latest';
+var INSTALL_SH_URL = 'https://raw.githubusercontent.com/' + UPDATE_REPO + '/main/install.sh';
+var RELEASE_URL_PREFIX = 'https://github.com/' + UPDATE_REPO + '/releases/';
+var UPDATE_NOTES_MAX_LINES = 8;
+var UPDATE_NOTE_MAX_CHARS = 160;
 var SVG_NS = 'http://www.w3.org/2000/svg';
 var DEFAULT_VISIBLE_DEVICES = 6;
 
@@ -823,30 +829,54 @@ function mount(root, api) {
 			deviceDrawer.close();
 	}
 
+	function capNote(line) {
+		var str = String(line == null ? '' : line).replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+		return str.length > UPDATE_NOTE_MAX_CHARS ? str.slice(0, UPDATE_NOTE_MAX_CHARS - 1) + '…' : str;
+	}
+
+	function safeReleaseUrl(url) {
+		var str = String(url || '').trim();
+		return str.indexOf(RELEASE_URL_PREFIX) === 0 && !/[\s"'<>]/.test(str) ? str : '';
+	}
+
+	// Accepts a GitHub "releases/latest" payload (tag_name / body / html_url /
+	// published_at) or an already normalized cached object. Remote-supplied
+	// commands (install_cmd) are deliberately ignored.
 	function normalizeUpdatePayload(raw) {
 		if (!raw || typeof raw !== 'object')
 			return null;
-		var ver = String(raw.version || raw.tag_name || '').trim().replace(/^v/i, '');
-		if (!ver)
+		var ver = String(raw.tag_name || raw.version || '').trim().replace(/^v/i, '');
+		if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(ver))
 			return null;
 		var notes = [];
-		if (Array.isArray(raw.notes)) {
-			notes = raw.notes.filter(Boolean).map(String);
-		} else if (typeof raw.body === 'string' && raw.body.trim()) {
-			notes = raw.body.split(/\r?\n/).map(function(line) {
-				return line.replace(/^\s*[-*•]\s*/, '').trim();
-			}).filter(Boolean).slice(0, 8);
+		if (typeof raw.body === 'string' && raw.body.trim()) {
+			notes = raw.body.trim().slice(0, 4000).split(/\r?\n/).map(function(line) {
+				return capNote(line.replace(/^\s*(?:#+|[-*•])\s*/, ''));
+			});
+		} else if (Array.isArray(raw.notes)) {
+			notes = raw.notes.slice(0, 32).map(capNote);
 		}
-		var date = String(raw.date || (raw.published_at ? String(raw.published_at).slice(0, 10) : '') || '').trim();
-		var releaseUrl = String(raw.release_url || raw.html_url || '').trim();
-		var installCmd = String(raw.install_cmd || '').trim();
+		notes = notes.filter(Boolean).slice(0, UPDATE_NOTES_MAX_LINES);
+		var date = String(raw.published_at || raw.date || '').trim().slice(0, 10);
+		if (!/^\d{4}-\d{2}-\d{2}$/.test(date))
+			date = '';
 		return {
 			version: ver,
 			date: date,
 			notes: notes,
-			release_url: /^https?:\/\//i.test(releaseUrl) ? releaseUrl : '',
-			install_cmd: installCmd
+			release_url: safeReleaseUrl(raw.html_url || raw.release_url)
 		};
+	}
+
+	function buildInstallCmd(version) {
+		var ver = String(version || '').trim();
+		if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(ver))
+			return '';
+		return 'uclient-fetch -qO- ' + INSTALL_SH_URL + ' | sh -s -- --version ' + ver;
+	}
+
+	function isHttpsUrl(url) {
+		return /^https:\/\/[^\s"'<>]+$/i.test(String(url || '').trim());
 	}
 
 	function copyText(text) {
@@ -1162,8 +1192,9 @@ function mount(root, api) {
 					return el('li', '', item);
 				});
 				notesList.replaceChildren.apply(notesList, lis);
-				if (info.install_cmd) {
-					setText(cmdCode, info.install_cmd);
+				var localCmd = buildInstallCmd(info.version);
+				if (localCmd) {
+					setText(cmdCode, localCmd);
 					cmdWrap.style.display = '';
 				} else {
 					cmdWrap.style.display = 'none';
@@ -1298,7 +1329,7 @@ function mount(root, api) {
 			d: 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z'
 		}));
 		var ghLink = el('a', 'mf-set-link mf-set-gh');
-		ghLink.href = 'https://github.com/huladabang/luci-theme-maofan';
+		ghLink.href = 'https://github.com/' + UPDATE_REPO;
 		ghLink.target = '_blank';
 		ghLink.rel = 'noreferrer';
 		ghLink.title = '查看 MaoFan 主题 GitHub 项目主页';
@@ -1348,7 +1379,7 @@ function mount(root, api) {
 			setText(checkUpdBtn, '检查中…');
 			setMsg('', false);
 			try {
-				var updUrl = (latest && latest.update && latest.update.url) || 'https://mao.fan/openwrt/theme/latest.json';
+				var updUrl = (latest && latest.update && latest.update.url) || DEFAULT_UPDATE_URL;
 				var info = await fetchUpdateInfo(updUrl);
 				if (!info)
 					throw Error('未能解析版本信息');
@@ -1537,7 +1568,7 @@ function mount(root, api) {
 	}
 
 	function fetchUpdateInfo(url) {
-		if (typeof fetch !== 'function' || !/^https?:\/\//i.test(String(url || '').trim()))
+		if (typeof fetch !== 'function' || !isHttpsUrl(url))
 			return Promise.reject(Error('无法请求更新源'));
 		var cleanUrl = String(url).trim();
 		var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1545,6 +1576,8 @@ function mount(root, api) {
 		return fetch(cleanUrl, {
 			method: 'GET',
 			cache: 'no-store',
+			credentials: 'omit',
+			headers: { 'Accept': 'application/vnd.github+json' },
 			signal: ctrl ? ctrl.signal : undefined
 		}).then(function(resp) {
 			if (!resp.ok)
@@ -1571,7 +1604,7 @@ function mount(root, api) {
 			return;
 		updateChecked = true;
 		var url = String(cfgObj.url).trim();
-		if (!/^https?:\/\//i.test(url))
+		if (!isHttpsUrl(url))
 			return;
 
 		var nowMs = Date.now();
@@ -1580,8 +1613,9 @@ function mount(root, api) {
 			if (cachedRaw) {
 				var cached = JSON.parse(cachedRaw);
 				if (cached && cached.url === url && (nowMs - (cached.ts || 0)) < 86400000) {
-					if (cached.info)
-						applyUpdateInfo(cached.info);
+					var cachedInfo = normalizeUpdatePayload(cached.info);
+					if (cachedInfo)
+						applyUpdateInfo(cachedInfo);
 					return;
 				}
 			}
