@@ -1292,6 +1292,7 @@ let response = {
 		temp_layout: lc(trim('' + (cfg.get('maofan', 'main', 'temp_layout') ?? 'grid'))) == 'stack' ? 'stack' : 'grid',
 		brand_title: trim('' + (cfg.get('maofan', 'main', 'brand_title') ?? '')),
 		wallpaper_mode: lc(trim('' + (cfg.get('maofan', 'main', 'wallpaper_mode') ?? 'bing'))) || 'bing',
+		wallpaper_url_set: length(trim('' + (cfg.get('maofan', 'main', 'wallpaper_url') ?? ''))) > 0,
 		update_check: (cfg.get('maofan', 'main', 'update_check') ?? '1') != '0',
 		interfaces: map(
 			filter(wan_info.dump_list ?? [], item => item?.interface && item.interface != 'loopback'),

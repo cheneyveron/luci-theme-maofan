@@ -1283,16 +1283,27 @@ function mount(root, api) {
 		brandInput.placeholder = '留空自动读取系统固件名（如 OpenWrt / ImmortalWrt）';
 
 		var wpSelect = el('select', 'mf-set-input');
-		[
-			['bing', '必应每日 4K 风景（默认）'],
-			['local', '本地目录轮播（/www/luci-static/maofan/background/）'],
-			['gradient', '内置纯流体渐变（零网络请求）']
-		].forEach(function(opt) {
-			var o = document.createElement('option');
-			o.value = opt[0];
-			o.textContent = opt[1];
-			wpSelect.appendChild(o);
-		});
+		// 'custom' (UCI wallpaper_url) is only offered when a URL is configured or
+		// already active, so saving unrelated settings never resets it.
+		function populateWallpaperOptions(curMode, hasCustomUrl) {
+			var opts = [
+				['bing', '必应每日 4K 风景（默认）'],
+				['local', '本地目录轮播（/www/luci-static/maofan/background/）'],
+				['gradient', '内置纯流体渐变（零网络请求）']
+			];
+			if (hasCustomUrl || curMode === 'custom')
+				opts.push(['custom', '自定义壁纸 URL（UCI maofan.main.wallpaper_url）']);
+			wpSelect.replaceChildren();
+			opts.forEach(function(opt) {
+				var o = document.createElement('option');
+				o.value = opt[0];
+				o.textContent = opt[1];
+				wpSelect.appendChild(o);
+			});
+			var valid = opts.some(function(opt) { return opt[0] === curMode; });
+			wpSelect.value = valid ? curMode : 'bing';
+		}
+		populateWallpaperOptions('bing', false);
 
 		var updCheck = document.createElement('input');
 		updCheck.type = 'checkbox';
@@ -1534,8 +1545,7 @@ function mount(root, api) {
 				navSelect.value = st.nav_layout === 'top' ? 'top' : 'side';
 				tempSelect.value = st.temp_layout === 'stack' ? 'stack' : 'grid';
 				brandInput.value = st.brand_title || '';
-				var wm = st.wallpaper_mode || 'bing';
-				wpSelect.value = (wm === 'local' || wm === 'gradient') ? wm : 'bing';
+				populateWallpaperOptions(st.wallpaper_mode || 'bing', !!st.wallpaper_url_set);
 				updCheck.checked = st.update_check !== false;
 				setMsg('', false);
 				openState = true;
