@@ -392,6 +392,7 @@ function createConnectionsModal(hostRoot, api, helpers) {
 	var isOpen = false;
 	var paused = false;
 	var loading = false;
+	var refetchQueued = false;
 	var timer = null;
 	var searchTimer = null;
 	var state = { ip: '', proto: 'all', status: 'all', q: '' };
@@ -663,10 +664,17 @@ function createConnectionsModal(hostRoot, api, helpers) {
 		setText(footerNote, statusNote + ' · ' + countNote);
 	}
 
+	// A filter change while a request is in flight queues one immediate
+	// refetch; the in-flight (now stale) response is discarded.
 	async function fetchData() {
-		if (!isOpen || loading)
+		if (!isOpen)
 			return;
+		if (loading) {
+			refetchQueued = true;
+			return;
+		}
 		loading = true;
+		refetchQueued = false;
 		refreshBtn.classList.add('is-spinning');
 		clearTimeout(timer);
 		try {
@@ -677,15 +685,18 @@ function createConnectionsModal(hostRoot, api, helpers) {
 				q: state.q,
 				limit: 200
 			});
-			if (isOpen && res && res.summary)
+			if (isOpen && !refetchQueued && res && res.summary)
 				renderData(res);
 		} catch (e) {
-			if (isOpen)
+			if (isOpen && !refetchQueued)
 				setText(footerNote, '读取连接失败：' + (e.message || e));
 		} finally {
 			loading = false;
 			refreshBtn.classList.remove('is-spinning');
-			if (isOpen && !paused)
+			clearTimeout(timer);
+			if (isOpen && refetchQueued)
+				timer = setTimeout(fetchData, 0);
+			else if (isOpen && !paused)
 				timer = setTimeout(fetchData, 3000);
 		}
 	}
@@ -738,6 +749,7 @@ function createDeviceDrawer(hostRoot, api, helpers, callbacks) {
 	var saving = false;
 	var staticOpen = false;
 	var staticLoading = false;
+	var staticLoadToken = 0;
 	var staticSaving = false;
 	var staticInfo = null;
 	var chartMode = 'realtime'; // 'realtime' | 'daily'
@@ -1211,10 +1223,13 @@ function createDeviceDrawer(hostRoot, api, helpers, callbacks) {
 		}
 	}
 
+	// Each load gets a token; only the latest request may update or clear the
+	// loading UI, so switching devices mid-request never leaves a stuck spinner.
 	async function loadStaticIpInfo() {
-		if (!currentData || staticLoading)
+		if (!currentData)
 			return;
 		var targetMac = currentData.client.mac;
+		var token = ++staticLoadToken;
 		staticLoading = true;
 		staticLoadingEl.style.display = '';
 		staticFormBody.style.display = 'none';
@@ -1222,7 +1237,7 @@ function createDeviceDrawer(hostRoot, api, helpers, callbacks) {
 		showStaticMsg('');
 		try {
 			var info = await api.staticIpGet(targetMac);
-			if (!staticOpen || !currentData || currentData.client.mac !== targetMac)
+			if (token !== staticLoadToken || !staticOpen || !currentData || currentData.client.mac !== targetMac)
 				return;
 			if (!info || !info.ok)
 				throw Error((info && info.error) || '读取静态 IP 配置失败');
@@ -1235,12 +1250,15 @@ function createDeviceDrawer(hostRoot, api, helpers, callbacks) {
 					staticIpPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 			}, 40);
 		} catch (e) {
+			if (token !== staticLoadToken)
+				return;
 			staticLoadingEl.style.display = 'none';
 			staticFormBody.style.display = 'none';
 			staticActions.style.display = 'none';
 			showStaticMsg('读取失败：' + (e.message || e), 'err');
 		} finally {
-			staticLoading = false;
+			if (token === staticLoadToken)
+				staticLoading = false;
 		}
 	}
 

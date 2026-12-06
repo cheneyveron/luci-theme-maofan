@@ -774,8 +774,13 @@ function mount(root, api) {
 	document.head.appendChild(css);
 	root.classList.add('mf-dashboard');
 
+	// Tear down once the root has been attached and later removed, independent
+	// of whether any snapshot poll ever succeeded.
+	var wasConnected = root.isConnected;
 	var observer = new MutationObserver(function() {
-		if (!root.isConnected && !first)
+		if (root.isConnected)
+			wasConnected = true;
+		else if (wasConnected)
 			cleanup();
 	});
 	observer.observe(document.body, { childList: true, subtree: true });
