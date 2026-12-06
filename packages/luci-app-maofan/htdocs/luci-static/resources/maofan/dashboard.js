@@ -971,7 +971,7 @@ function mount(root, api) {
 		mirrorCheck.checked = false;
 		var mirrorRow = add(el('label', 'mf-set-check-row mf-upg-mirror'), [
 			mirrorCheck,
-			el('span', '', '使用国内加速镜像下载安装包（ghfast.top；校验清单始终直连 GitHub）')
+			el('span', '', '优先使用国内加速镜像下载安装包（ghfast.top / gh-proxy.com；直连失败时也会自动切换，校验值始终直连 GitHub 获取）')
 		]);
 
 		var upgStageEl = el('span', 'mf-upg-stage', '');

@@ -89,7 +89,9 @@ if (action == 'start') {
 	if (length(existing_pid) && pid_alive(existing_pid))
 		reply({ ok: true, started: false, running: true, message: '升级任务正在进行中' });
 
-	// Mirrors are opt-in; they only serve payload assets, never SHA256SUMS.txt
+	// use_mirror only tries mirrors before github.com for payload assets (the
+	// script falls back to mirrors anyway); checksums always come directly from
+	// api.github.com / github.com, never from a mirror
 	let use_mirror = (req.use_mirror === true);
 	let target = (type(req.target) == 'string') ? trim(replace(req.target, /^[vV]/, '')) : '';
 	if (length(target) && !match(target, /^[0-9]+\.[0-9]+\.[0-9]+$/))

@@ -1,13 +1,18 @@
 #!/bin/sh
 # MaoFan Web UI detached online upgrader
 # Fetches GitHub Release assets of the fork with mandatory SHA-256 verification.
-# SHA256SUMS.txt is always fetched directly from github.com over HTTPS; mirrors
-# (opt-in) may only serve the .ipk / stun assets, which must match that file.
+# Trusted checksums come from the GitHub release API JSON (per-asset "digest"),
+# fetched directly from api.github.com over HTTPS, never through a mirror; only
+# if it lacks a digest do we fall back to SHA256SUMS.txt fetched directly from
+# github.com. Payload assets (.ipk / stun) try github.com first and fall back to
+# the ghfast.top / gh-proxy.com mirrors; --mirror only puts the mirrors first.
+# Every downloaded file must match a trusted checksum before it is used.
 set -eu
 trap '' HUP
 
 REPO="cheneyveron/luci-theme-maofan"
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+API_BASE="https://api.github.com/repos/${REPO}/releases"
+MIRRORS="https://ghfast.top/ https://gh-proxy.com/"
 DEFAULT_REL="r1"
 MANIFEST_FILE="/etc/maofan/installed-files.list"
 LOCK_DIR="/tmp/maofan-upgrade.lock"
@@ -123,7 +128,7 @@ elif command -v apk >/dev/null 2>&1; then
 else
 	PKG_MGR="unpack"
 fi
-log_line "环境检查通过（包管理器：${PKG_MGR}，下载工具：${FETCH_TOOL}，加速镜像：${USE_MIRROR}）"
+log_line "环境检查通过（包管理器：${PKG_MGR}，下载工具：${FETCH_TOOL}，镜像优先：${USE_MIRROR}）"
 
 fetch_to_file() {
 	url="$1"
@@ -145,26 +150,32 @@ fetch_to_file() {
 	esac
 }
 
-fetch_text() {
-	url="$1"
-	timeout="${2:-8}"
-	case "$FETCH_TOOL" in
-		curl)
-			curl -fsSL --connect-timeout 5 --max-time "$timeout" "$url" 2>/dev/null
-			;;
-		uclient-fetch)
-			uclient-fetch -q -T "$timeout" -O - "$url" 2>/dev/null
-			;;
-		wget)
-			wget -q -T "$timeout" -O - "$url" 2>/dev/null
-			;;
-		*)
-			return 1
-			;;
-	esac
+# GitHub release API JSON helpers. JSON is parsed by ucode (a package
+# dependency), never by sed. api_sums emits "<sha256>  <name>" only for assets
+# whose digest matches ^sha256:[0-9a-f]{64}$ and whose name is a plain filename.
+api_tag() {
+	command -v ucode >/dev/null 2>&1 || return 0
+	ucode -l fs -e 'let d; try { d = json(fs.stdin.read("all") ?? ""); } catch (e) { d = null; }
+if (type(d?.tag_name) == "string") print(d.tag_name, "\n");' < "$1" 2>/dev/null || true
 }
 
-# Step 2: Resolve latest official version
+api_sums() {
+	command -v ucode >/dev/null 2>&1 || return 0
+	ucode -l fs -e 'let d; try { d = json(fs.stdin.read("all") ?? ""); } catch (e) { d = null; }
+for (let a in (type(d?.assets) == "array" ? d.assets : [])) {
+	let m = match(type(a?.digest) == "string" ? a.digest : "", /^sha256:([0-9a-f]{64})$/);
+	if (m && type(a.name) == "string" && match(a.name, /^[A-Za-z0-9._+-]+$/))
+		print(m[1], "  ", a.name, "\n");
+}' < "$1" 2>/dev/null || true
+}
+
+TMP_DIR="$(mktemp -d /tmp/maofan-upgrade-work.XXXXXX)"
+RELEASE_JSON="$TMP_DIR/release.json"
+API_SUMS="$TMP_DIR/api.sums"
+FILE_SUMS="$TMP_DIR/SHA256SUMS.txt"
+
+# Step 2: Resolve version via the release API (direct api.github.com, HTTPS).
+# The same JSON is the trusted checksum source, so only one request is made.
 write_state "running" 2 22 "正在检测官方最新版本…" ""
 if [ -n "$REQ_VER" ]; then
 	clean_req="$(printf '%s' "$REQ_VER" | sed 's/^[vV]//')"
@@ -173,14 +184,20 @@ if [ -n "$REQ_VER" ]; then
 	else
 		fail "目标版本号格式无效"
 	fi
+	fetch_to_file "${API_BASE}/tags/v${TARGET_VER}" "$RELEASE_JSON" 20 || rm -f "$RELEASE_JSON"
 else
-	raw_api="$(fetch_text "$API_URL" 8 || true)"
-	TARGET_VER="$(printf '%s' "$raw_api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)"
+	fetch_to_file "${API_BASE}/latest" "$RELEASE_JSON" 20 || rm -f "$RELEASE_JSON"
+	if [ -s "$RELEASE_JSON" ]; then
+		TARGET_VER="$(api_tag "$RELEASE_JSON" | head -n 1 | sed 's/^[vV]//')"
+	fi
 fi
 
 if ! printf '%s' "$TARGET_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
 	fail "无法获取官方最新版本号，请检查路由器外网连接"
 fi
+
+: > "$API_SUMS"
+[ -s "$RELEASE_JSON" ] && api_sums "$RELEASE_JSON" > "$API_SUMS"
 
 PKG_VER="${TARGET_VER}-${DEFAULT_REL}"
 TAG_VER="v${TARGET_VER}"
@@ -192,27 +209,41 @@ BASE_URL="https://github.com/${REPO}/releases/download/${TAG_VER}"
 log_line "目标版本：${TAG_VER}（${PKG_VER}）"
 write_state "running" 3 35 "正在下载 ${TAG_VER} 安装包与校验清单…" "$TARGET_VER"
 
-TMP_DIR="$(mktemp -d /tmp/maofan-upgrade-work.XXXXXX)"
-
-# Checksum list: direct github.com HTTPS only, never through a mirror.
+# Fallback checksum list: direct github.com HTTPS only, never through a mirror.
+# (uclient-fetch cannot follow github.com's release redirect; curl/wget can.)
 download_sums() {
-	dest="$TMP_DIR/SHA256SUMS.txt"
-	rm -f "$dest"
-	fetch_to_file "${BASE_URL}/SHA256SUMS.txt" "$dest" 30 && [ -s "$dest" ]
+	rm -f "$FILE_SUMS"
+	fetch_to_file "${BASE_URL}/SHA256SUMS.txt" "$FILE_SUMS" 30 && [ -s "$FILE_SUMS" ]
 }
 
-# Payload assets: direct first; mirrors only when opted in. Integrity is
-# enforced afterwards against the directly fetched SHA256SUMS.txt.
+# Trusted "<sha256>  <name>" line for an exact filename: API digest first,
+# then the directly fetched SHA256SUMS.txt (if any). Empty when unknown.
+sum_line() {
+	for src in "$API_SUMS" "$FILE_SUMS"; do
+		[ -s "$src" ] || continue
+		line="$(awk -v f="$1" 'NF == 2 && $2 == f && $1 ~ /^[0-9a-fA-F]+$/ && length($1) == 64 { print $1 "  " $2; exit }' "$src" || true)"
+		if [ -n "$line" ]; then
+			printf '%s\n' "$line"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# Payload assets: github.com direct first, then mirrors (mirrors first when
+# opted in, or once a direct download has failed, to avoid repeated timeouts).
+# Safe because every file is verified against trusted checksums.
+DIRECT_FAILED=0
 download_asset() {
 	fname="$1"
 	dest="$TMP_DIR/$fname"
 	raw_url="${BASE_URL}/${fname}"
-	if [ "$USE_MIRROR" -eq 1 ]; then
-		mirrors="https://ghfast.top/ https://gh-proxy.com/ direct"
+	if [ "$USE_MIRROR" -eq 1 ] || [ "$DIRECT_FAILED" -eq 1 ]; then
+		sources="$MIRRORS direct"
 	else
-		mirrors="direct"
+		sources="direct $MIRRORS"
 	fi
-	for m in $mirrors; do
+	for m in $sources; do
 		if [ "$m" = "direct" ]; then
 			try_url="$raw_url"
 		else
@@ -220,8 +251,14 @@ download_asset() {
 		fi
 		rm -f "$dest"
 		if fetch_to_file "$try_url" "$dest" 30 && [ -s "$dest" ]; then
+			if [ "$m" = "direct" ]; then
+				log_line "已从 GitHub 直连下载 ${fname}"
+			else
+				log_line "已通过加速镜像 ${m} 下载 ${fname}"
+			fi
 			return 0
 		fi
+		[ "$m" = "direct" ] && DIRECT_FAILED=1
 	done
 	return 1
 }
@@ -249,22 +286,36 @@ detect_stun_arch() {
 	esac
 }
 
-# Download SHA256SUMS.txt and the 3 ipk packages
 command -v sha256sum >/dev/null 2>&1 || fail "系统缺少 sha256sum，无法校验安装包，已中止升级"
-
-log_line "直连 GitHub 下载 SHA256SUMS.txt…"
-download_sums || fail "无法直连 GitHub 下载 SHA256SUMS.txt（校验清单不经过加速镜像），已中止升级"
-
-for f in "$PKG1" "$PKG2" "$PKG3"; do
-	log_line "下载 ${f}…"
-	download_asset "$f" || fail "下载 ${f} 失败，请切换加速镜像开关或检查网络后重试"
-done
 
 STUN_ARCH="$(detect_stun_arch)"
 STUN_ASSET=""
 STUN_DOWNLOADED=0
-if [ -n "$STUN_ARCH" ]; then
-	STUN_ASSET="maofan-stun-${STUN_ARCH}"
+[ -n "$STUN_ARCH" ] && STUN_ASSET="maofan-stun-${STUN_ARCH}"
+
+# Resolve trusted checksums before downloading anything
+api_count="$(grep -c . "$API_SUMS" 2>/dev/null || true)"
+log_line "GitHub API（api.github.com 直连）提供 ${api_count:-0} 条 SHA-256 摘要"
+need_sums=0
+for f in "$PKG1" "$PKG2" "$PKG3" $STUN_ASSET; do
+	[ -n "$(sum_line "$f")" ] || need_sums=1
+done
+if [ "$need_sums" -eq 1 ]; then
+	log_line "GitHub API 摘要不完整，改为直连 GitHub 下载 SHA256SUMS.txt…"
+	download_sums || log_line "提示：无法直连 GitHub 下载 SHA256SUMS.txt"
+fi
+for f in "$PKG1" "$PKG2" "$PKG3"; do
+	[ -n "$(sum_line "$f")" ] || fail "无法从 GitHub API 或 SHA256SUMS.txt 获取 ${f} 的校验值（校验来源不经过加速镜像），已中止升级"
+done
+
+for f in "$PKG1" "$PKG2" "$PKG3"; do
+	log_line "下载 ${f}…"
+	download_asset "$f" || fail "下载 ${f} 失败（已尝试 GitHub 直连与加速镜像），请检查网络后重试"
+done
+
+if [ -n "$STUN_ASSET" ] && [ -z "$(sum_line "$STUN_ASSET")" ]; then
+	log_line "提示：缺少 ${STUN_ASSET} 校验值，跳过下载并保留现有 STUN 工具"
+elif [ -n "$STUN_ASSET" ]; then
 	log_line "下载 ${STUN_ASSET}…"
 	if download_asset "$STUN_ASSET"; then
 		STUN_DOWNLOADED=1
@@ -279,8 +330,8 @@ write_state "running" 4 62 "正在校验安装包 SHA-256 完整性…" "$TARGET
 verify_list="$PKG1 $PKG2 $PKG3"
 [ "$STUN_DOWNLOADED" -eq 1 ] && verify_list="$verify_list $STUN_ASSET"
 for f in $verify_list; do
-	line="$(awk -v f="$f" 'NF == 2 && $2 == f && $1 ~ /^[0-9a-fA-F]+$/ && length($1) == 64 { print $1 "  " $2; exit }' "$TMP_DIR/SHA256SUMS.txt" || true)"
-	[ -n "$line" ] || fail "SHA256SUMS.txt 中缺少 ${f} 校验记录，已中止升级"
+	line="$(sum_line "$f")"
+	[ -n "$line" ] || fail "GitHub API 与 SHA256SUMS.txt 中均缺少 ${f} 校验记录，已中止升级"
 	printf '%s\n' "$line" >> "$TMP_DIR/verify.sums"
 done
 (cd "$TMP_DIR" && sha256sum -c verify.sums >> "$LOG_FILE" 2>&1) || fail "安装包 SHA-256 校验失败，已拒绝覆盖系统文件"
